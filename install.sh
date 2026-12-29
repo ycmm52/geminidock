@@ -193,8 +193,28 @@ if [[ "$HAS_SWIFTC" -eq 1 && "$NO_COMPILE" -eq 0 ]]; then
     echo "检测到 swiftc，正在为 ${ARCH_NAME} 从源码编译 gemini-ax-helper..."
     TMP_HELPER="$INSTALL_DIR/.gemini-ax-helper.tmp.$$"
     rm -f "$TMP_HELPER"
-    swiftc -O -framework Cocoa -framework ApplicationServices \
-      "$INSTALL_DIR/ax_helper.swift" -o "$TMP_HELPER"
+    compile_helper() {
+      local out="$1" sdk log
+      log="$(mktemp)"
+      if swiftc -O -framework Cocoa -framework ApplicationServices \
+        "$INSTALL_DIR/ax_helper.swift" -o "$out" 2>"$log"; then
+        rm -f "$log"; return 0
+      fi
+      # 默认 SDK 与当前 swiftc 版本不匹配时（如 CLT 混装），尝试用本机已有兼容 SDK 编译
+      for sdk in $(ls -d /Library/Developer/CommandLineTools/SDKs/MacOSX*.sdk \
+        /Applications/Xcode*.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX*.sdk \
+        2>/dev/null | sort -rV); do
+        [[ -d "$sdk" ]] || continue
+        rm -f "$out"
+        if swiftc -O -sdk "$sdk" -framework Cocoa -framework ApplicationServices \
+          "$INSTALL_DIR/ax_helper.swift" -o "$out" 2>"$log"; then
+          echo "提示：默认 SDK 与 swiftc 版本不匹配，已改用 ${sdk} 编译"
+          rm -f "$log"; return 0
+        fi
+      done
+      cat "$log" >&2; rm -f "$log"; return 1
+    }
+    compile_helper "$TMP_HELPER"
     chmod +x "$TMP_HELPER"
     rm -f "$INSTALL_DIR/gemini-ax-helper"
     mv -f "$TMP_HELPER" "$INSTALL_DIR/gemini-ax-helper"
