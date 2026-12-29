@@ -1270,7 +1270,7 @@ func hasRemoveFolderButton(_ mw: AXUIElement) -> Bool {
         guard axString(el, kAXRoleAttribute) == "AXButton" else { return false }
         let h = axString(el, kAXHelpAttribute)
         let d = axString(el, kAXDescriptionAttribute)
-        return h == "移除此选择" || h == "移除此選擇" || h == "Remove this selection" || (d == "移除" && (h.contains("选择") || h.contains("選擇")))
+        return h == "移除此选择" || h == "移除此選擇" || h == "Remove this selection" || (d == "移除" && (h.contains("选择") || h.contains("選擇") || h == "移除這個選項" || h == "Remove this option"))
     }) != nil
 }
 
@@ -1942,7 +1942,7 @@ func startNewTask(_ axApp: AXUIElement, _ mw: AXUIElement) -> Bool {
            guard axString(el, kAXRoleAttribute) == "AXButton" else { return false }
            let h = axString(el, kAXHelpAttribute)
            let d = axString(el, kAXDescriptionAttribute)
-           return h == "移除此选择" || h == "移除此選擇" || h == "Remove this selection" || (d == "移除" && (h.contains("选择") || h.contains("選擇")))
+           return h == "移除此选择" || h == "移除此選擇" || h == "Remove this selection" || (d == "移除" && (h.contains("选择") || h.contains("選擇") || h == "移除這個選項" || h == "Remove this option"))
        }) {
         axPress(rmBtn)
         _ = waitUntil(timeoutSec: 2.0, intervalMs: 60) {
