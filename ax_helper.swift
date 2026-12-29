@@ -1159,7 +1159,7 @@ func ensureMainWindowDetailed(_ axApp: AXUIElement, app: NSRunningApplication) -
     let wasHidden = app.isHidden
     var created = false
     if let mb = asAXUIElement(axAttr(axApp, kAXMenuBarAttribute)) {
-        let openTitles = Set(["打开应用", "Open App", "Open Gemini"])
+        let openTitles = Set(["打开应用", "開啟應用程式", "Open App", "Open Gemini"])
         if let openItem = axFind(mb, maxDepth: 4, pred: { openTitles.contains(axString($0, kAXTitleAttribute)) }) {
             axPress(openItem)
             created = waitUntil(timeoutSec: kWindowAppearTimeoutSec, intervalMs: 120) { getMainWindow(axApp) != nil }
@@ -1261,7 +1261,7 @@ func findFolderButton(_ mw: AXUIElement) -> AXUIElement? {
     return axFind(mw, maxDepth: 15, pred: { el in
         guard axString(el, kAXRoleAttribute) == "AXButton" else { return false }
         let d = axString(el, kAXDescriptionAttribute)
-        return d == "文件夹" || d == "Folders" || d == "Folder"
+        return d == "文件夹" || d == "資料夾" || d == "Folders" || d == "Folder"
     })
 }
 
@@ -1270,7 +1270,7 @@ func hasRemoveFolderButton(_ mw: AXUIElement) -> Bool {
         guard axString(el, kAXRoleAttribute) == "AXButton" else { return false }
         let h = axString(el, kAXHelpAttribute)
         let d = axString(el, kAXDescriptionAttribute)
-        return h == "移除此选择" || h == "Remove this selection" || (d == "移除" && h.contains("选择"))
+        return h == "移除此选择" || h == "移除此選擇" || h == "Remove this selection" || (d == "移除" && (h.contains("选择") || h.contains("選擇")))
     }) != nil
 }
 
@@ -1289,7 +1289,7 @@ func hasSelectedFolderChip(_ mw: AXUIElement, expectedName: String) -> Bool {
         guard axString(el, kAXRoleAttribute) == "AXButton" else { return false }
         let d = axString(el, kAXDescriptionAttribute)
         let h = axString(el, kAXHelpAttribute)
-        return (d == expectedName && h == expectedName) || h == "移除此选择" || h == "Remove this selection"
+        return (d == expectedName && h == expectedName) || h == "移除此选择" || h == "移除此選擇" || h == "Remove this selection"
     }) != nil
 }
 
@@ -1298,13 +1298,13 @@ func isInTaskMode(_ mw: AXUIElement) -> Bool {
     if hasRemoveFolderButton(mw) { return true }
     if let ta = findComposerTextArea(mw) {
         let d = axString(ta, kAXDescriptionAttribute)
-        if d.contains("分配任务") || d.lowercased().contains("assign") || d.lowercased().contains("task") {
+        if d.contains("分配任务") || d.contains("指派任務") || d.contains("任務") || d.lowercased().contains("assign") || d.lowercased().contains("task") {
             return true
         }
     }
     if let btn = axFind(mw, maxDepth: 15, pred: { axString($0, "AXIdentifier") == "chat-input-mode-assign" }) {
         let h = axString(btn, kAXHelpAttribute)
-        if h.contains("切换到对话") || h.lowercased().contains("switch to chat") {
+        if h.contains("切换到对话") || h.contains("切換至對話") || h.lowercased().contains("switch to chat") {
             return true
         }
     }
@@ -1411,12 +1411,12 @@ func ensureSidebarVisible(_ axApp: AXUIElement) -> Bool {
 
 func isSidebarItemNeedsAttention(_ desc: String) -> Bool {
     let lower = desc.lowercased()
-    return desc.contains("需要注意") || lower.contains("needs attention")
+    return desc.contains("需要注意") || desc.contains("需要處理") || lower.contains("needs attention")
 }
 
 func isSidebarItemBusy(_ desc: String) -> Bool {
     let lower = desc.lowercased()
-    if desc.contains("进行中") || desc.contains("正在") {
+    if desc.contains("进行中") || desc.contains("進行中") || desc.contains("正在") {
         return true
     }
     if lower.contains("in progress") || lower.contains("running") {
@@ -1896,7 +1896,7 @@ func selectReusableMountedConversation(
 func startNewTask(_ axApp: AXUIElement, _ mw: AXUIElement) -> Bool {
     var triggered = false
     if let mb = asAXUIElement(axAttr(axApp, kAXMenuBarAttribute)) {
-        let titles = Set(["发起新对话", "New Chat", "New chat"])
+        let titles = Set(["发起新对话", "發起對話", "新對話", "New Chat", "New chat"])
         if let item = axFind(mb, maxDepth: 4, pred: { titles.contains(axString($0, kAXTitleAttribute)) }) {
             if axPress(item) == .success { triggered = true }
         }
@@ -1905,7 +1905,7 @@ func startNewTask(_ axApp: AXUIElement, _ mw: AXUIElement) -> Bool {
         if let btn = axFind(mw, maxDepth: 12, pred: { el in
             guard axString(el, kAXRoleAttribute) == "AXButton" else { return false }
             let d = axString(el, kAXDescriptionAttribute)
-            return d == "发起新对话" || d == "New chat" || d == "New Chat"
+            return d == "新對話" || d == "发起新对话" || d == "New chat" || d == "New Chat"
         }) {
             if axPress(btn) == .success { triggered = true }
         }
@@ -1926,7 +1926,7 @@ func startNewTask(_ axApp: AXUIElement, _ mw: AXUIElement) -> Bool {
         } else if let mb = asAXUIElement(axAttr(axApp, kAXMenuBarAttribute)),
                   let swItem = axFind(mb, maxDepth: 4, pred: {
                       let t = axString($0, kAXTitleAttribute)
-                      return t == "切换到任务" || t.lowercased().contains("switch to task")
+                      return t == "切换到任务" || t == "切換至任務" || t.lowercased().contains("switch to task")
                   }) {
             axPress(swItem)
         }
@@ -1942,7 +1942,7 @@ func startNewTask(_ axApp: AXUIElement, _ mw: AXUIElement) -> Bool {
            guard axString(el, kAXRoleAttribute) == "AXButton" else { return false }
            let h = axString(el, kAXHelpAttribute)
            let d = axString(el, kAXDescriptionAttribute)
-           return h == "移除此选择" || h == "Remove this selection" || (d == "移除" && h.contains("选择"))
+           return h == "移除此选择" || h == "移除此選擇" || h == "Remove this selection" || (d == "移除" && (h.contains("选择") || h.contains("選擇")))
        }) {
         axPress(rmBtn)
         _ = waitUntil(timeoutSec: 2.0, intervalMs: 60) {
@@ -1967,8 +1967,8 @@ func findModelSelectorButton(_ window: AXUIElement) -> AXUIElement? {
         guard role == "AXButton" || role == "AXPopUpButton" || role == "AXMenuButton" else { return false }
         let desc = axString(el, kAXDescriptionAttribute).lowercased()
         let help = axString(el, kAXHelpAttribute).lowercased()
-        return desc.contains("选择模型") || desc.contains("select model") || desc.contains("choose model") ||
-            help.contains("下一个模型") || help.contains("next model")
+        return desc.contains("选择模型") || desc.contains("選取模型") || desc.contains("select model") || desc.contains("choose model") ||
+            help.contains("下一个模型") || help.contains("下一個模型") || help.contains("next model")
     }
     if let hit = axFind(root, maxDepth: depthLimit, pred: matchById)
         ?? axFind(root, maxDepth: depthLimit, pred: matchByLabel) {
@@ -1994,7 +1994,7 @@ func parseModelNameFromSelector(_ btn: AXUIElement) -> String {
 func parseModelNameFromLabel(_ raw: String) -> String {
     let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
     if trimmed.isEmpty { return "" }
-    let suffixes = ["，选择模型", ", 选择模型", "，Select model", ", Select model", "，Choose model", ", Choose model", "选择模型", "Select model", "Choose model"]
+    let suffixes = ["，选择模型", "，選取模型", "，Select model", "，Choose model", ", 选择模型", ", 選取模型", ", Select model", ", Choose model", "选择模型", "選取模型", "Select model", "Choose model"]
     for s in suffixes {
         if let r = trimmed.range(of: s, options: [.caseInsensitive]) {
             let head = String(trimmed[..<r.lowerBound]).trimmingCharacters(in: CharacterSet(charactersIn: " ,，\t\n"))
@@ -2023,7 +2023,7 @@ func findNextModelMenuItem(_ axApp: AXUIElement) -> AXUIElement? {
     }
     return axFind(menuBar, maxDepth: 6, pred: { el in
         let t = axString(el, kAXTitleAttribute)
-        return t == "下一个模型" || t.lowercased() == "next model"
+        return t == "下一个模型" || t == "下一個模型" || t.lowercased() == "next model"
     })
 }
 
@@ -2194,7 +2194,7 @@ func handleAllowSheetIfPresent(_ axApp: AXUIElement, expectedBase: String) -> (o
         if let allowBtn = axFind(sheet, maxDepth: 6, pred: { el in
             let id = axString(el, "AXIdentifier")
             let d = axString(el, kAXDescriptionAttribute)
-            return (id == "action-button-1" && (d == "允许" || d == "Allow")) || d == "允许" || d == "Allow"
+            return (id == "action-button-1" && (d == "允许" || d == "允許" || d == "Allow")) || d == "允许" || d == "允許" || d == "Allow"
         }) {
             axPress(allowBtn)
             _ = waitUntil(timeoutSec: 3.0, intervalMs: 60) {
@@ -2459,9 +2459,9 @@ func isContinueActionButton(_ el: AXUIElement) -> Bool {
     guard axString(el, kAXRoleAttribute) == "AXButton" else { return false }
     let id = axString(el, "AXIdentifier")
     let d = axString(el, kAXDescriptionAttribute)
-    return id == "tab_stop_继续" || id == "tab_stop_Continue" ||
-           d == "继续" || d == "Continue" ||
-           d.hasPrefix("继续，") || d.hasPrefix("继续,") ||
+    return id == "tab_stop_继续" || id == "tab_stop_繼續" || id == "tab_stop_Continue" ||
+           d == "继续" || d == "繼續" || d == "Continue" ||
+           d.hasPrefix("继续，") || d.hasPrefix("继续,") || d.hasPrefix("繼續，") || d.hasPrefix("繼續,") ||
            d.hasPrefix("Continue,") || d.hasPrefix("Continue，")
 }
 
@@ -2476,8 +2476,13 @@ func textIndicatesBackupLimit(_ text: String) -> Bool {
         return true
     }
     if text.contains("无法完成备份") ||
-       text.contains("备份上限") ||
-       text.contains("备份失败") ||
+       text.contains("無法完成備份") ||
+       text.contains("無法建立") ||
+       text.contains("無法備份") ||
+       text.contains("備份上限") ||
+       text.contains("備份失敗") ||
+       text.contains("不備份繼續") ||
+       text.contains("無法備份") ||
        text.contains("不备份继续") {
         return true
     }
@@ -2612,7 +2617,7 @@ func inputAndSendPromptBackground(_ axApp: AXUIElement, prompt: String, skipPost
                   guard axString(el, kAXRoleAttribute) == "AXButton" else { return false }
                   let id = axString(el, "AXIdentifier")
                   let d = axString(el, kAXDescriptionAttribute)
-                  return id == "tab_stop_继续" || id == "tab_stop_Continue" || d == "继续" || d == "Continue"
+                  return id == "tab_stop_继续" || id == "tab_stop_繼續" || id == "tab_stop_Continue" || d == "继续" || d == "繼續" || d == "Continue"
               }) {
         axPress(contBtn)
         usleep(450_000)
@@ -2840,20 +2845,20 @@ func isRenameMenuItem(title: String, desc: String) -> Bool {
     let d = desc.trimmingCharacters(in: .whitespacesAndNewlines)
     let tl = t.lowercased()
     let dl = d.lowercased()
-    return t == "重命名" || d == "重命名" || tl == "rename" || dl == "rename" ||
-           t.contains("重命名") || d.contains("重命名") || tl.contains("rename") || dl.contains("rename")
+    return t == "重命名" || d == "重命名" || t == "重新命名" || d == "重新命名" || tl == "rename" || dl == "rename" ||
+           t.contains("重命名") || d.contains("重命名") || t.contains("重新命名") || d.contains("重新命名") || tl.contains("rename") || dl.contains("rename")
 }
 
 func isRenameConfirmButton(id: String, title: String, desc: String, enabled: Bool?) -> Bool {
     if enabled == false { return false }
     let idTrim = id.trimmingCharacters(in: .whitespacesAndNewlines)
-    if idTrim == "tab_stop_确认" || idTrim.lowercased() == "tab_stop_confirm" || idTrim.lowercased() == "tab_stop_save" {
+    if idTrim == "tab_stop_确认" || idTrim == "tab_stop_確認" || idTrim.lowercased() == "tab_stop_confirm" || idTrim.lowercased() == "tab_stop_save" {
         return true
     }
     let d = desc.trimmingCharacters(in: .whitespacesAndNewlines)
     let t = title.trimmingCharacters(in: .whitespacesAndNewlines)
     let vals = Set([d, t, d.lowercased(), t.lowercased()])
-    return !vals.isDisjoint(with: ["确认", "重命名", "确定", "保存", "完成", "confirm", "rename", "ok", "save", "done"])
+    return !vals.isDisjoint(with: ["确认", "確認", "重命名", "重新命名", "确定", "保存", "儲存", "完成", "confirm", "rename", "ok", "save", "done"])
 }
 
 func isMatchingConversationContextMenu(
@@ -3792,7 +3797,8 @@ if cmd == "dispatch" {
 // 匹配工具运行确认的完整标题，避免把「允许」通用按钮当作工具授权。
 func toolConfirmationName(_ text: String) -> String? {
     let patterns = [
-        #"^要运行\s*[“「『"]([^”」』"\r\n]+)[”」』"]\s*吗\s*[?？]$"#,
+        #"^要(?:运行|執行)\s*[“「『"]([^”」』"\r\n]+)[”」』"]\s*[吗嗎]\s*[?？]$"#,
+        #"^要允許 Gemini 使用[“「『"]([^”」』"\r\n]+)[”」』"]\s*[吗嗎]\s*[?？]$"#,
         #"^(?:Do you want to run|Run)\s+[“"]([^”"\r\n]+)[”"]\s*[?？]$"#,
     ]
     let title = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3807,7 +3813,7 @@ func toolConfirmationName(_ text: String) -> String? {
 
 func isAllowConfirmationButtonLabel(_ text: String) -> Bool {
     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-    for prefix in ["允许", "Allow"] {
+    for prefix in ["允许", "允許", "Allow"] {
         if trimmed == prefix { return true }
         if trimmed.hasPrefix(prefix) {
             let rest = trimmed.dropFirst(prefix.count)
@@ -3820,7 +3826,7 @@ func isAllowConfirmationButtonLabel(_ text: String) -> Bool {
 }
 
 func isAllowConfirmationButton(id: String, title: String, desc: String) -> Bool {
-    if id == "tab_stop_允许" || id == "tab_stop_Allow" {
+    if id == "tab_stop_允许" || id == "tab_stop_允許" || id == "tab_stop_Allow" {
         return true
     }
     return isAllowConfirmationButtonLabel(title) || isAllowConfirmationButtonLabel(desc)
