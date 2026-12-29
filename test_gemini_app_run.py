@@ -24,7 +24,7 @@ from pathlib import Path
 WORK_DIR = Path(__file__).resolve().parent
 CLI_BIN = WORK_DIR / "gemini-app-run"
 HELPER_SRC = WORK_DIR / "ax_helper.swift"
-HELPER_BIN = WORK_DIR / "gemini-ax-helper"
+HELPER_BIN = Path(os.environ.get("GEMINI_APP_RUN_TEST_HELPER_BIN", str(WORK_DIR / "gemini-ax-helper")))
 
 
 FAKE_HELPER_PY = r'''#!/usr/bin/env python3
@@ -3278,7 +3278,7 @@ function run(argv) {
 
     def test_ax_helper_allow_button_shortcut_suffix(self):
         """ax_helper 允许按钮支持「允许/Allow」带快捷键后缀，且拒绝无关后缀。"""
-        helper_bin = CLI_BIN.parent / "gemini-ax-helper"
+        helper_bin = HELPER_BIN
         self.assertTrue(helper_bin.is_file(), f"缺少编译后的 {helper_bin}")
         for desc in ("允许，键盘快捷键为 Command Return", "Allow, keyboard shortcut Command Return"):
             p = subprocess.run([str(helper_bin), "self-test-allow-button", "--desc", desc],
@@ -3293,7 +3293,7 @@ function run(argv) {
 
     def test_ax_helper_allow_button_tab_stop_id(self):
         """ax_helper 允许按钮支持 id 为 tab_stop_允许 / tab_stop_Allow。"""
-        helper_bin = CLI_BIN.parent / "gemini-ax-helper"
+        helper_bin = HELPER_BIN
         self.assertTrue(helper_bin.is_file(), f"缺少编译后的 {helper_bin}")
         for btn_id in ("tab_stop_允许", "tab_stop_Allow"):
             p = subprocess.run([str(helper_bin), "self-test-allow-button", "--id", btn_id],
@@ -3303,7 +3303,7 @@ function run(argv) {
 
     def test_ax_helper_rename_context_menu_real_fixture(self):
         """基于真机 AXCell/AXMenu 夹具：同格内同 conv_id 菜单（即使 frame=0）可命中，且拒绝误命中其他会话的隐藏菜单。"""
-        helper_bin = CLI_BIN.parent / "gemini-ax-helper"
+        helper_bin = HELPER_BIN
         self.assertTrue(helper_bin.is_file(), f"缺少编译后的 {helper_bin}")
         target_cid = "sidebar.conversation.c_54c384f52324b79c"
         # 真机实测结构：AXCell 内与按钮同级的 AXMenu（id=conv_id，关闭态 frame_w=0，含「重命名」项）
@@ -3356,7 +3356,7 @@ function run(argv) {
 
     def test_ax_helper_rename_confirm_button_real_fixture(self):
         """基于真机 AXSheet 夹具：命中 id=tab_stop_确认 / desc=确认，拒绝取消按钮及禁用态。"""
-        helper_bin = CLI_BIN.parent / "gemini-ax-helper"
+        helper_bin = HELPER_BIN
         self.assertTrue(helper_bin.is_file(), f"缺少编译后的 {helper_bin}")
         p_ok = subprocess.run(
             [
@@ -4598,6 +4598,286 @@ function run(argv) {
         cs_block = src[cs_start:cs_end]
         self.assertIn("screen_locked: failure.snapshot.screenLocked", cs_block)
         self.assertIn("display_asleep: failure.snapshot.displayAsleep", cs_block)
+
+        # 6) 消除不安全裸强转与 CF 数组类型混淆：所有 AX 转换均走 CFGetTypeID 安全封装
+        code_only = "\n".join(re.sub(r"//.*", "", ln) for ln in src.splitlines())
+        self.assertIn("func asAXUIElement(", code_only)
+        self.assertIn("func asAXUIElementArray(", code_only)
+        self.assertIn("func asAXValue(", code_only)
+        self.assertNotIn("as? [AXUIElement]", code_only, "禁止绕过 CFGetTypeID 的 [AXUIElement] 直接数组转型")
+
+    def test_quality_gate_markdown_heading_verifies_section_only(self):
+        """校验 check_result_quality：## 验证 缺数字时不得被 ## 改动 / 乱序章节 / 列表项劫持 / 缺章节 Fail-Open 绕过。"""
+        loader = importlib.machinery.SourceFileLoader("gemini_app_run_qgate_check", str(CLI_BIN))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+
+        brief_f = self.root / "q_brief.md"
+        brief_f.write_text("任务说明\n\n## 怎么算过\n- 单测全部通过\n", encoding="utf-8")
+
+        bad_samples = [
+            # 1) 标准顺序但 ## 验证 无数字
+            "状态: ok\n\n## 结果\n已完成\n\n## 改动\n修改 3 处逻辑\n\n## 验证\n已目检通过\n\n## 没做完\n无\n\n## 要我接手\n无\n\nDONE\n",
+            # 2) 乱序章节（## 验证 排在 ## 改动 前面，不得吞入后文 ## 改动 里的数字）
+            "状态: ok\n\n## 结果\n已完成\n\n## 没做完\n无\n\n## 要我接手\n无\n\n## 验证\n已目检通过\n\n## 改动\n修改 3 处逻辑\n\nDONE\n",
+            # 3) 前文列表项含 `- 验证：调整 2 处`，不得劫持真正的 ## 验证 章节
+            "状态: ok\n\n## 结果\n已完成\n\n## 改动\n- 验证：调整 2 处逻辑\n\n## 验证\n已目检通过\n\n## 没做完\n无\n\n## 要我接手\n无\n\nDONE\n",
+            # 4) 缺失 ## 验证 章节时必须 Fail-Closed，不得回退扫全文
+            "状态: ok\n\n## 结果\n已完成 5 项\n\n## 改动\n修改 3 处逻辑\n\n## 没做完\n无\n\n## 要我接手\n无\n\nDONE\n",
+        ]
+        for idx, sample in enumerate(bad_samples):
+            p = self.root / f"q_res_bad_{idx}.md"
+            p.write_text(sample, encoding="utf-8")
+            ok_bad, issues_bad = mod.check_result_quality(p, brief_f, self.child_a)
+            self.assertFalse(ok_bad, f"sample {idx} should fail")
+            self.assertTrue(any("验证" in item and "数字" in item for item in issues_bad), (idx, issues_bad))
+
+        res_good = self.root / "q_res_good.md"
+        res_good.write_text(
+            "状态: ok\n\n## 结果\n已完成\n\n## 改动\n修改 3 处逻辑\n\n## 验证\n运行 12 个单测全部通过\n\n## 没做完\n无\n\n## 要我接手\n无\n\nDONE\n",
+            encoding="utf-8",
+        )
+        ok_good, issues_good = mod.check_result_quality(res_good, brief_f, self.child_a)
+        self.assertTrue(ok_good, issues_good)
+
+    def test_quality_gate_bullet_verification_section_passes(self):
+        """回归验证：列表式 `- 验证：` / `* 验证：` 带数字证据应通过，无数字时不得吞入后续列表章节的数字。"""
+        mod = self._load_cli_module(self.state_dir)
+        brief_f = self.root / "q_brief_bullet_pass.md"
+        brief_f.write_text("任务说明\n\n## 怎么算过\n- 单测全部通过\n", encoding="utf-8")
+
+        for idx, sample in enumerate(
+            [
+                "状态: ok\n- 结果：已完成\n- 改动：修改 3 处\n- 验证：运行 12 个单测全部通过\n- 没做完：无\n- 要我接手：无\nDONE\n",
+                "状态: ok\n* 结果：已完成\n* 改动：修改 3 处\n* 验证：运行 8 个单测全部通过\n* 没做完：无\n* 要我接手：无\nDONE\n",
+            ]
+        ):
+            p = self.root / f"q_res_bullet_good_{idx}.md"
+            p.write_text(sample, encoding="utf-8")
+            ok, issues = mod.check_result_quality(p, brief_f, self.child_a)
+            self.assertTrue(ok, (idx, issues))
+
+        res_bullet_no_digit = self.root / "q_res_bullet_bad.md"
+        res_bullet_no_digit.write_text(
+            "状态: ok\n- 结果：已完成\n- 验证：已目检通过，未运行测试\n- 改动：修改 3 处逻辑\n- 没做完：无\n- 要我接手：无\nDONE\n",
+            encoding="utf-8",
+        )
+        ok_bad, issues_bad = mod.check_result_quality(res_bullet_no_digit, brief_f, self.child_a)
+        self.assertFalse(ok_bad, issues_bad)
+        self.assertTrue(any("验证" in item and "数字" in item for item in issues_bad), issues_bad)
+
+    def test_quality_gate_heading_verification_stops_at_bullet_section(self):
+        """回归验证：无数字的 `## 验证` 后跟带数字的列表式 `- 改动：` / `* 改动：` 时必须判定为证据不足。"""
+        mod = self._load_cli_module(self.state_dir)
+        brief_f = self.root / "q_brief_bullet_stop.md"
+        brief_f.write_text("任务说明\n\n## 怎么算过\n- 单测全部通过\n", encoding="utf-8")
+
+        for idx, sample in enumerate(
+            [
+                "状态: ok\n\n## 结果\n已完成\n\n## 验证\n已目检通过，未运行测试\n\n- 改动：修改 3 处逻辑\n- 没做完：无\n- 要我接手：无\n\nDONE\n",
+                "状态: ok\n\n## 结果\n已完成\n\n## 验证\n已目检通过，未运行测试\n\n* 改动：修改 3 处逻辑\n* 没做完：无\n* 要我接手：无\n\nDONE\n",
+            ]
+        ):
+            p = self.root / f"q_res_heading_bullet_stop_{idx}.md"
+            p.write_text(sample, encoding="utf-8")
+            ok, issues = mod.check_result_quality(p, brief_f, self.child_a)
+            self.assertFalse(ok, f"sample {idx} should fail")
+            self.assertTrue(any("验证" in item and "数字" in item for item in issues), (idx, issues))
+
+    def test_cli_rejects_non_finite_timeout_and_poll_and_bad_env_int(self):
+        env = self._base_env(connected=[self.parent_a])
+        for bad_args in (
+            ["--timeout", "nan"],
+            ["--timeout", "inf"],
+            ["--poll", "nan"],
+            ["--poll", "inf"],
+            ["--poll", "-1"],
+        ):
+            p = subprocess.run(
+                [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), *bad_args],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(p.returncode, 2, (bad_args, p.stderr))
+
+        # 非法 GEMINI_APP_RUN_MAX_TOTAL_CONTINUE 环境变量不崩溃并正常回退
+        env_bad_int = self._base_env(connected=[self.parent_a], extra={"GEMINI_APP_RUN_MAX_TOTAL_CONTINUE": "not-an-int"})
+        p_ok = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "1", "--poll", "0.5"],
+            env=env_bad_int,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(p_ok.returncode, 0, p_ok.stderr)
+
+    def test_native_helper_arg_validation_and_finite_json_bounds(self):
+        """原生 ax_helper 对缺值/非有限数值参数返回合法失败 JSON 与一致退出码（兼容无 TCC 权限的 CI）。"""
+        self.assertTrue(HELPER_BIN.is_file(), f"缺少编译后的 {HELPER_BIN}")
+        pre_trust_cases = [
+            ["resolve-mount"],
+            ["plan-desktop-restore", "--gemini-state"],
+            ["plan-desktop-restore", "--gemini-state", "invalid_state"],
+            ["self-test-wake-transition", "--frames-json", "not-json"],
+        ]
+        for argv in pre_trust_cases:
+            p = subprocess.run([str(HELPER_BIN), *argv], capture_output=True, text=True, timeout=5)
+            self.assertEqual(p.returncode, 2, (argv, p.stdout, p.stderr))
+            data = json.loads(p.stdout.strip())
+            self.assertFalse(data["ok"])
+            self.assertEqual(data["code"], 2)
+
+        post_trust_cases = [
+            ["stop-conv", "--conv-id", "sidebar.conversation.c1", "--wait-sec", "inf"],
+            ["stop-conv", "--conv-id", "sidebar.conversation.c1", "--wait-sec", "abc"],
+            ["stop-conv", "--conv-id", "sidebar.conversation.c1", "--wait-sec", "-1"],
+            ["unknown-subcommand"],
+        ]
+        for argv in post_trust_cases:
+            p = subprocess.run([str(HELPER_BIN), *argv], capture_output=True, text=True, timeout=5)
+            self.assertIn(p.returncode, (2, 10), (argv, p.stdout, p.stderr))
+            data = json.loads(p.stdout.strip())
+            self.assertFalse(data["ok"])
+            self.assertEqual(data["code"], p.returncode)
+
+        # 实测 sanitizeJSONResult：含 NaN / +Inf / -Inf 的 JSONResult 经 emitAndExit 后必须输出完整合法 JSON 并保留有限字段
+        p_san = subprocess.run([str(HELPER_BIN), "self-test-json-sanitize"], capture_output=True, text=True, timeout=5)
+        self.assertEqual(p_san.returncode, 0, (p_san.stdout, p_san.stderr))
+        san_data = json.loads(p_san.stdout.strip())
+        self.assertTrue(san_data["ok"])
+        self.assertEqual(san_data["message"], "sanitized_ok")
+        self.assertNotIn("foreground_sec", san_data)
+        self.assertNotIn("restore_sec", san_data)
+        self.assertNotIn("sidebar_scroll_before", san_data)
+        self.assertAlmostEqual(san_data["sidebar_scroll_after"], 0.42, places=3)
+        self.assertEqual(san_data["step_timings_ms"], {"valid_ms": 12.5})
+
+    def test_fair_lock_same_fd_reentry_and_signal_window_safety(self):
+        """P0-1 回归：同进程复用单 fd 时，即使信号落入 flock(LOCK_EX) 后、_HELD_LOCK_DEPTH+=1 前的窗口也不得自死锁。"""
+        mod = self._load_cli_module(self.state_dir)
+        lf = mod._get_process_lock_file()
+        # 模拟信号落在刚拿到内核 flock(LOCK_EX) 但 _HELD_LOCK_DEPTH 尚未递增（仍为 0）的瞬间
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        mod._HELD_LOCK_DEPTH = 0
+        try:
+            t0 = time.monotonic()
+            with mod.fair_lock("release-lease", mod.LOCK_PRIORITY_HIGH, wait_sec=1.5) as locked:
+                self.assertTrue(locked)
+            self.assertLess(time.monotonic() - t0, 0.5)
+            # 再模拟信号落在 LOCK_UN 刚释放但 _HELD_LOCK_DEPTH 尚未递减（仍为 1）的瞬间：
+            # 1) 若锁空闲，同 fd 重入成功并维持外层深度 1
+            mod._HELD_LOCK_DEPTH = 1
+            with mod.fair_lock("release-lease", mod.LOCK_PRIORITY_HIGH, wait_sec=1.5) as locked2:
+                self.assertTrue(locked2)
+            self.assertEqual(mod._HELD_LOCK_DEPTH, 1)
+
+            # 2) 若外部进程此时已抢走内核锁，绝不无锁闯入临界区，安全回退排队并按 wait_sec 超时返回 False
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+            holder = subprocess.Popen(
+                [
+                    sys.executable, "-c",
+                    "import fcntl, sys, time; f = open(sys.argv[1], 'a+'); fcntl.flock(f.fileno(), fcntl.LOCK_EX); print('READY', flush=True); time.sleep(5)",
+                    str(mod.LOCK_FILE),
+                ],
+                stdout=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                assert holder.stdout is not None
+                self.assertEqual(holder.stdout.readline().strip(), "READY")
+                mod._HELD_LOCK_DEPTH = 1
+                with mod.fair_lock("release-lease", mod.LOCK_PRIORITY_HIGH, wait_sec=0.15) as locked3:
+                    self.assertFalse(locked3)
+            finally:
+                holder.kill()
+                holder.wait(timeout=5)
+                if holder.stdout:
+                    holder.stdout.close()
+        finally:
+            try:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            mod._HELD_LOCK_DEPTH = 0
+
+    def test_sigterm_while_waiting_in_high_priority_fair_lock_does_not_self_deadlock(self):
+        """回归验证：进程在高优 fair_lock 排队等锁期间收到 SIGTERM 触发 stop-conv + release-lease，不得被自身外层旧票据自死锁。"""
+        env = self._base_env(
+            connected=[self.parent_a],
+            extra={
+                "FAKE_CONV_ID": "sidebar.conversation.c_siglock01",
+                "FAKE_SKIP_INITIAL_RESULT": "1",
+                "FAKE_CONV_STATUS_SEQ": json.dumps(["busy"]),
+                "GEMINI_APP_RUN_CONTINUE_CHECK_SEC": "0.2",
+            },
+        )
+        proc = subprocess.Popen(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "2", "--poll", "0.5"],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        lock_fh = None
+        try:
+            # 1) 等任务进入 running 状态
+            deadline = time.monotonic() + 10.0
+            ready = False
+            while time.monotonic() < deadline:
+                files = list((self.state_dir / "tasks").glob(f"*-{proc.pid}.json"))
+                if files:
+                    try:
+                        if json.loads(files[0].read_text(encoding="utf-8")).get("status") == "running":
+                            ready = True
+                            break
+                    except Exception:
+                        pass
+                time.sleep(0.05)
+            self.assertTrue(ready, "被测任务未能在 10s 内进入 running")
+
+            # 2) 外部进程抢占 dispatch.lock，等待子进程在 conv-status 高优排队中挂出自己的 0 级票据
+            lock_fh = open(self.state_dir / "dispatch.lock", "a+")
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            ticket_seen = False
+            wait_t = time.monotonic() + 5.0
+            while time.monotonic() < wait_t:
+                tickets = list((self.state_dir / "lock_queue").glob(f"0_*_{proc.pid}_*.ticket"))
+                if tickets:
+                    ticket_seen = True
+                    break
+                time.sleep(0.05)
+            self.assertTrue(ticket_seen, "未观测到子进程挂出高优排队票据")
+
+            # 3) 在子进程仍阻塞于高优 fair_lock 等锁期间发送 SIGTERM，随后释放外层锁
+            proc.send_signal(signal.SIGTERM)
+            time.sleep(0.15)
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+            lock_fh.close()
+            lock_fh = None
+
+            # 4) 修复后子进程必须在数秒内完成 click-stop、释放租约并退出 130，且不遗留任何死票
+            rc = proc.wait(timeout=8.0)
+            self.assertEqual(rc, 130)
+            leftover = list((self.state_dir / "lock_queue").glob(f"*_{proc.pid}_*.ticket"))
+            self.assertEqual(leftover, [], f"退出后残留票据: {leftover}")
+            stop_logs = [e for e in self._read_logs() if e.get("cmd") in ("click-stop", "stop-conv")]
+            self.assertTrue(stop_logs, "收到 SIGTERM 后应正常拿到锁并调用 click-stop/stop-conv")
+        finally:
+            if lock_fh is not None:
+                try:
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                lock_fh.close()
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+            for s in (proc.stdout, proc.stderr):
+                if s is not None:
+                    s.close()
 
 
 if __name__ == "__main__":

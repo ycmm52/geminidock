@@ -24,6 +24,7 @@ import datetime
 import fcntl
 import itertools
 import json
+import math
 import os
 import platform
 import re
@@ -32,6 +33,7 @@ import signal
 import statistics
 import subprocess
 import sys
+import threading
 import time
 
 from pathlib import Path
@@ -398,6 +400,28 @@ def get_max_idle_convs_per_mount() -> int:
 
 _TICKET_SEQ = itertools.count(1)
 _HELD_LOCK_DEPTH = 0
+_PROC_LOCK = threading.RLock()
+_LOCK_FH = None
+_LOCK_FH_PID = 0
+_LOCK_FH_PATH: Path | None = None
+
+
+def _get_process_lock_file():
+    """按当前 PID 与 LOCK_FILE 复用单一打开文件描述符，避免 Darwin flock 同进程双 fd 信号重入互斥死锁。"""
+    global _LOCK_FH, _LOCK_FH_PID, _LOCK_FH_PATH
+    cur_pid = os.getpid()
+    if _LOCK_FH is not None and not _LOCK_FH.closed and _LOCK_FH_PID == cur_pid and _LOCK_FH_PATH == LOCK_FILE:
+        return _LOCK_FH
+    if _LOCK_FH is not None:
+        try:
+            _LOCK_FH.close()
+        except OSError:
+            pass
+    LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
+    _LOCK_FH = open(LOCK_FILE, "a+")
+    _LOCK_FH_PID = cur_pid
+    _LOCK_FH_PATH = LOCK_FILE
+    return _LOCK_FH
 
 
 def get_lock_busy_alert_sec() -> float:
@@ -484,6 +508,27 @@ def is_auto_restart_enabled() -> bool:
     return True
 
 
+def _safe_mtime(path: Path) -> float:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{next(_TICKET_SEQ)}.tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        tmp.replace(path)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
 def record_helper_metric(subcmd: str, duration_sec: float, ok: bool, timeout: bool, code: int) -> None:
     """将 conv-status / dispatch 的调用耗时追加记入滚动文件 helper_metrics.jsonl。"""
     if subcmd not in ("conv-status", "dispatch"):
@@ -503,9 +548,7 @@ def record_helper_metric(subcmd: str, duration_sec: float, ok: bool, timeout: bo
         lines = HELPER_METRICS_FILE.read_text(encoding="utf-8").splitlines()
         if len(lines) > HELPER_METRICS_MAX_LINES:
             kept = "\n".join(lines[-HELPER_METRICS_KEEP_LINES:]) + "\n"
-            tmp = HELPER_METRICS_FILE.with_suffix(".tmp")
-            tmp.write_text(kept, encoding="utf-8")
-            tmp.replace(HELPER_METRICS_FILE)
+            _atomic_write_text(HELPER_METRICS_FILE, kept)
     except OSError:
         pass
 
@@ -548,10 +591,7 @@ def load_app_health_state() -> dict:
 
 def save_app_health_state(state: dict) -> None:
     try:
-        APP_HEALTH_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-        tmp = APP_HEALTH_STATE_FILE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(APP_HEALTH_STATE_FILE)
+        _atomic_write_text(APP_HEALTH_STATE_FILE, json.dumps(state, ensure_ascii=False, indent=2))
     except OSError:
         pass
 
@@ -1034,28 +1074,41 @@ def fair_lock(
     deadline_ts: float | None = None,
     wait_sec: float | None = None,
 ):
-    """两级优先级 + 先来先服务(FCFS)排队锁，底层仍由 dispatch.lock 互斥并记录每次持锁时长。"""
+    """两级优先级 + 先来先服务(FCFS)排队锁，底层复用进程级单 fd + RLock，避免 Darwin flock 信号窗口自死锁。"""
     global _HELD_LOCK_DEPTH
     ensure_state_dirs()
     LOCK_QUEUE_DIR.mkdir(parents=True, exist_ok=True)
-    # 依据: 若同进程在持锁期间收到 SIGTERM/SIGINT 触发信号处理器内的 stop_active_conversation/release_pool_lease，
-    # 必须直接重入复用已持有的锁，否则会在自身持锁帧上自我死锁直到 STOP_LOCK_WAIT_SEC 超时。
-    if _HELD_LOCK_DEPTH > 0:
-        _HELD_LOCK_DEPTH += 1
-        t0 = time.time()
-        try:
-            yield True
-        finally:
-            _HELD_LOCK_DEPTH -= 1
-            record_lock_hold(action=action, priority=priority, wait_sec=0.0, hold_sec=max(0.0, time.time() - t0))  # 依据: 同进程重入直接复用已持有的锁，等待时间为 0
-        return
+    with _PROC_LOCK:
+        lf = _get_process_lock_file()
+        # 若同进程已在持锁帧收到 SIGTERM/SIGINT 重入，先在同 fd 上幂等核验内核排他锁仍在手；
+        # 即使信号恰好落在 LOCK_UN 之后与 _HELD_LOCK_DEPTH -= 1 之间的极窄指令窗口，也能安全重加或回退排队。
+        if _HELD_LOCK_DEPTH > 0:
+            reentered_ok = False
+            try:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                reentered_ok = True
+            except BlockingIOError:
+                reentered_ok = False
+            if reentered_ok:
+                _HELD_LOCK_DEPTH += 1
+                t0 = time.time()
+                try:
+                    yield True
+                finally:
+                    if _HELD_LOCK_DEPTH == 1:
+                        try:
+                            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+                        except OSError:
+                            pass
+                    _HELD_LOCK_DEPTH = max(0, _HELD_LOCK_DEPTH - 1)
+                    record_lock_hold(action=action, priority=priority, wait_sec=0.0, hold_sec=max(0.0, time.time() - t0))  # 依据: 同进程重入直接复用已持有的锁，等待时间为 0
+                return
 
-    if deadline_ts is None and wait_sec is not None:
-        deadline_ts = time.time() + max(0.0, float(wait_sec))
+        if deadline_ts is None and wait_sec is not None:
+            deadline_ts = time.time() + max(0.0, float(wait_sec))
 
-    # 纯非阻塞模式（如后台顺手点备份提示）：仅当队列为空且 flock 立即可得时拿锁
-    if wait_sec == 0.0:
-        with open(LOCK_FILE, "a+") as lf:
+        # 纯非阻塞模式（如后台顺手点备份提示）：仅当队列为空且 flock 立即可得时拿锁
+        if wait_sec == 0.0:
             if _list_live_tickets(time.time()):
                 yield False
                 return
@@ -1064,49 +1117,56 @@ def fair_lock(
             except BlockingIOError:
                 yield False
                 return
-            acquired_ts = time.time()
             _HELD_LOCK_DEPTH += 1
+            acquired_ts = time.time()
             try:
                 yield True
             finally:
-                _HELD_LOCK_DEPTH -= 1
                 hold_sec = max(0.0, time.time() - acquired_ts)
-                try:
-                    fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
-                except OSError:
-                    pass
+                if _HELD_LOCK_DEPTH == 1:
+                    try:
+                        fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+                _HELD_LOCK_DEPTH = max(0, _HELD_LOCK_DEPTH - 1)
                 record_lock_hold(action=action, priority=priority, wait_sec=0.0, hold_sec=hold_sec)  # 依据: 非阻塞模式不排队等待，wait_sec 恒为 0
-        return
+            return
 
-    seq = next(_TICKET_SEQ)
-    enqueue_ts = time.time()
-    ticket_name = f"{priority}_{time.time_ns():019d}_{os.getpid()}_{seq:06d}.ticket"
-    ticket_path = LOCK_QUEUE_DIR / ticket_name
-    tmp_ticket = LOCK_QUEUE_DIR / f".{ticket_name}.{os.getpid()}.tmp"
-    try:
-        tmp_ticket.write_text(f"{os.getpid()} {action}\n", encoding="utf-8")
-        os.replace(tmp_ticket, ticket_path)
-    except OSError:
-        tmp_ticket.unlink(missing_ok=True)
-        # 退化到直接写 ticket
+        seq = next(_TICKET_SEQ)
+        enqueue_ts = time.time()
+        ticket_name = f"{priority}_{time.time_ns():019d}_{os.getpid()}_{seq:06d}.ticket"
+        ticket_path = LOCK_QUEUE_DIR / ticket_name
+        tmp_ticket = LOCK_QUEUE_DIR / f".{ticket_name}.{os.getpid()}.tmp"
         try:
-            ticket_path.write_text(f"{os.getpid()} {action}\n", encoding="utf-8")
+            tmp_ticket.write_text(f"{os.getpid()} {action}\n", encoding="utf-8")
+            os.replace(tmp_ticket, ticket_path)
         except OSError:
-            pass
+            tmp_ticket.unlink(missing_ok=True)
+            # 退化到直接写 ticket
+            try:
+                ticket_path.write_text(f"{os.getpid()} {action}\n", encoding="utf-8")
+            except OSError:
+                pass
 
-    acquired = False
-    acquired_ts = 0.0
-    wait_actual = 0.0  # 依据: 实际等锁耗时初值为 0
-    try:
-        with open(LOCK_FILE, "a+") as lf:
+        acquired_ts = 0.0
+        wait_actual = 0.0  # 依据: 实际等锁耗时初值为 0
+        my_pid = os.getpid()
+        try:
             while True:
                 now_ts = time.time()
                 live = _list_live_tickets(now_ts)
-                is_head = (not live) or (live[0].name == ticket_name) or (ticket_path not in live)
+                # 若同进程在外层等锁帧被 SIGTERM 打断进入信号处理器的内层 fair_lock，
+                # 队头可能是自身外层帧遗留的旧票据；允许同 PID 继承队头避免自我死锁拖死全池。
+                is_head = (
+                    (not live)
+                    or (live[0].name == ticket_name)
+                    or (_parse_ticket_pid(live[0].name) == my_pid)
+                    or (ticket_path not in live)
+                )
                 if is_head:
                     try:
                         fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                        acquired = True
+                        _HELD_LOCK_DEPTH += 1
                         acquired_ts = time.time()
                         wait_actual = max(0.0, acquired_ts - enqueue_ts)
                         break
@@ -1120,22 +1180,22 @@ def fair_lock(
                     time.sleep(min(LOCK_QUEUE_POLL_SEC, remaining))
                 else:
                     time.sleep(LOCK_QUEUE_POLL_SEC)
-            _HELD_LOCK_DEPTH += 1
             try:
                 yield True
             finally:
-                _HELD_LOCK_DEPTH -= 1
                 hold_sec = max(0.0, time.time() - acquired_ts)
-                try:
-                    fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
-                except OSError:
-                    pass
+                if _HELD_LOCK_DEPTH == 1:
+                    try:
+                        fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+                _HELD_LOCK_DEPTH = max(0, _HELD_LOCK_DEPTH - 1)
                 record_lock_hold(action=action, priority=priority, wait_sec=wait_actual, hold_sec=hold_sec)
-    finally:
-        try:
-            ticket_path.unlink(missing_ok=True)
-        except OSError:
-            pass
+        finally:
+            try:
+                ticket_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def acquire_dispatch_lock(lf, deadline_ts: float) -> bool:
@@ -1162,7 +1222,14 @@ def run_helper_json(args: list[str], timeout_sec: float | None = None) -> tuple[
     subcmd = args[0] if args else "helper"
     t0 = time.monotonic()
     try:
-        res = subprocess.run([str(helper)] + args, capture_output=True, text=True, timeout=effective_timeout)
+        res = subprocess.run(
+            [str(helper)] + args,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=effective_timeout,
+        )
     except subprocess.TimeoutExpired:
         elapsed = max(0.0, time.monotonic() - t0)
         record_helper_metric(subcmd=subcmd, duration_sec=elapsed, ok=False, timeout=True, code=13)
@@ -1409,8 +1476,18 @@ def check_result_quality(result_path: Path, brief_path: Path, project_dir: Path)
                 if not (project_dir / rel).exists():
                     issues.append(f"验收要求的文件不存在：{rel}")
             if re.search(r"(测试|单测|pytest|test|通过)", criteria, re.IGNORECASE):
-                ver_m = re.search(r"(?ms)^\s*(?:#{1,4}}\s*|\*\*|[-*]\s*)?验证(?:\*\*|\s*[:：]|\s*$)(.*?)(?:^\s*(?:#{1,4}\s*|\*\*|[-*]\s*)?(?:没做完|要我接手)(?:\*\*|\s*[:：]|\s*$)|\Z)", text)
-                ver_body = ver_m.group(1) if ver_m else text
+                ver_stop = (
+                    r"(?=^\s*(?:#{1,6}\s+|(?:[-*]\s*)?\*\*(?:结果|改动|验证|没做完|要我接手)(?:\*\*|\s*[:：]|\s*$)"
+                    r"|(?:[-*]\s*)?(?:结果|改动|没做完|要我接手)(?:\s*[:：]|\s*$))|\Z)"
+                )
+                ver_m = re.search(
+                    r"(?ms)^\s*(?:#{1,6}\s+|\*\*)?验证(?:\*\*|\s*[:：]|\s*$)(.*?)" + ver_stop,
+                    text,
+                ) or re.search(
+                    r"(?ms)^\s*[-*]\s*(?:\*\*)?验证(?:\*\*|\s*[:：]|\s*$)(.*?)" + ver_stop,
+                    text,
+                )
+                ver_body = ver_m.group(1) if ver_m else ""
                 if not re.search(r"\d+", ver_body):
                     issues.append("「验证」段缺少具体数字/命令验证证据")
     return len(issues) == 0, issues
@@ -1473,9 +1550,7 @@ def downgrade_result_to_partial(result_path: Path, issues: list[str]) -> None:
 
 
 def save_state(state_file: Path, state: dict):
-    tmp = state_file.with_suffix(".tmp")
-    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(state_file)
+    _atomic_write_text(state_file, json.dumps(state, ensure_ascii=False, indent=2))
 
 
 def load_pool() -> dict:
@@ -1580,9 +1655,7 @@ def prune_idle_pool_entries(pool: dict, max_idle_per_mount: int | None = None) -
 def save_pool(pool: dict):
     ensure_state_dirs()
     prune_idle_pool_entries(pool)
-    tmp = POOL_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(pool, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(POOL_FILE)
+    _atomic_write_text(POOL_FILE, json.dumps(pool, ensure_ascii=False, indent=2))
 
 
 def reap_dead_pool_leases(pool: dict) -> bool:
@@ -1732,7 +1805,13 @@ def release_pool_lease(
         return
     ensure_state_dirs()
     try:
-        with fair_lock("release-lease", LOCK_PRIORITY_HIGH):
+        with fair_lock("release-lease", LOCK_PRIORITY_HIGH, wait_sec=get_stop_lock_wait_sec()) as locked:
+            if not locked:
+                try:
+                    eprint(f"[gemini-app-run] 警告：释放会话 {conv_id} 租约等待派发锁超时，交由死进程回收兜底。")
+                except OSError:
+                    pass
+                return
             pool = load_pool()
             entry = pool.get("conversations", {}).get(conv_id)
             if isinstance(entry, dict) and int(entry.get("busy_pid") or 0) == owner_pid:
@@ -2320,7 +2399,7 @@ def cmd_prepare_pool(args) -> int:
 
 def cmd_status(args) -> int:
     ensure_state_dirs()
-    files = sorted(TASKS_DIR.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+    files = sorted(TASKS_DIR.glob("*.json"), key=_safe_mtime, reverse=True)
     running = []
     recent = []
     now = time.time()
@@ -2394,8 +2473,12 @@ def cmd_run(args) -> int:
         eprint(f"错误：任务书文件不存在：{brief_src}")
         return 2
 
-    if args.timeout <= 0:
-        eprint("错误：--timeout 必须大于 0（单位：分钟）")
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        eprint("错误：--timeout 必须是大于 0 的有限数字（单位：分钟）")
+        return 2
+
+    if not math.isfinite(args.poll) or args.poll <= 0:
+        eprint("错误：--poll 必须是大于 0 的有限数字（单位：秒）")
         return 2
 
     allow_open_panel = bool(
@@ -2512,7 +2595,10 @@ def cmd_run(args) -> int:
                 save_state(state_file, state)
             except OSError:
                 pass
-            eprint(f"\n派发未开工前收到信号 {signum}，退出 13 供上层重试或回落（任务 {task_id}）")
+            try:
+                eprint(f"\n派发未开工前收到信号 {signum}，退出 13 供上层重试或回落（任务 {task_id}）")
+            except OSError:
+                pass
             sys.exit(13)
         state["stop_verified"] = stop_active_conversation(leased_conv_id or state.get("conv_id", ""))
         release_pool_lease(leased_conv_id, my_pid, last_done=False, last_outcome="cancelled")
@@ -2526,7 +2612,10 @@ def cmd_run(args) -> int:
             save_state(state_file, state)
         except OSError:
             pass
-        eprint(f"\n已中断任务 {task_id}（信号 {signum}）")
+        try:
+            eprint(f"\n已中断任务 {task_id}（信号 {signum}）")
+        except OSError:
+            pass
         sys.exit(130)
 
     signal.signal(signal.SIGINT, handle_signal)
@@ -2970,7 +3059,11 @@ def cmd_run(args) -> int:
     continue_count = 0
     no_progress_continue_count = 0
     # 依据: 环境变量仅用于单测覆盖总续跑硬上限，默认 12 次且至少 1 次
-    max_total_continue_count = max(1, int(os.environ.get("GEMINI_APP_RUN_MAX_TOTAL_CONTINUE", str(MAX_TOTAL_CONTINUE_COUNT))))
+    raw_max_total_cont = os.environ.get("GEMINI_APP_RUN_MAX_TOTAL_CONTINUE", "").strip()
+    try:
+        max_total_continue_count = max(1, int(raw_max_total_cont)) if raw_max_total_cont else MAX_TOTAL_CONTINUE_COUNT
+    except ValueError:
+        max_total_continue_count = MAX_TOTAL_CONTINUE_COUNT
     continue_send_fail_count = 0
     steered_count = 0  # 依据: 中途插话次数初值为 0
     extended_count = 0  # 依据: 自动延时次数初值为 0

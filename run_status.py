@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import datetime
 import fcntl
+import itertools
 import json
 import os
 import re
@@ -24,7 +25,7 @@ NEGATED = re.compile(r'(?:⛔|禁止|禁|不许|不要|不能|别|勿)[^。；�
 
 def read_text(path):
     try:
-        return path.read_text(errors='replace')
+        return path.read_text(encoding='utf-8', errors='replace')
     except OSError:
         return ''
 
@@ -37,10 +38,20 @@ def read_json(path):
         return {}
 
 
+_TMP_SEQ = itertools.count(1)
+
+
 def write_json(path, value):
-    tmp = path.with_name(f'{path.name}.{os.getpid()}.tmp')
-    tmp.write_text(json.dumps(value, ensure_ascii=False) + '\n')
-    tmp.replace(path)
+    tmp = path.with_name(f'{path.name}.{os.getpid()}.{next(_TMP_SEQ)}.tmp')
+    try:
+        tmp.write_text(json.dumps(value, ensure_ascii=False) + '\n', encoding='utf-8')
+        tmp.replace(path)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
 
 
 def queue_info(run):
